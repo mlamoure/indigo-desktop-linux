@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bin="${HOME}/.local/bin"
+share="${XDG_DATA_HOME:-$HOME/.local/share}"
+if [[ ${1:-} == --bar ]]; then
+  dir="$HOME/.config/omarchy/plugins/indigo.desktop"
+  command -v omarchy >/dev/null
+  omarchy plugin validate "$PWD/omarchy"
+  install -d "$dir"
+  install -m644 omarchy/{manifest.json,BarWidget.qml} "$dir/"
+  omarchy plugin enable indigo.desktop "${@:2}"
+  exit 0
+fi
+for dep in secret-tool python3; do command -v "$dep" >/dev/null || { echo "Missing $dep" >&2; exit 1; }; done
+python3 -c 'import gi; gi.require_version("Gtk","4.0")'
+if [[ ! -x bin/indigo-desktop ]]; then
+  cargo build --release --locked
+  src=target/release/indigo-desktop
+else
+  src=bin/indigo-desktop
+fi
+install -d "$bin" "$share/applications" "$share/icons/hicolor/scalable/apps"
+install -m755 "$src" "$bin/indigo-desktop.next"
+mv "$bin/indigo-desktop.next" "$bin/indigo-desktop"
+install -m755 scripts/indigo-setup "$bin/"
+# Keep the widget available for first-time activation from General settings.
+install -d "$share/indigo-desktop/omarchy"
+install -m644 omarchy/{manifest.json,BarWidget.qml} "$share/indigo-desktop/omarchy/"
+install -m644 packaging/*.svg "$share/icons/hicolor/scalable/apps/"
+cat > "$share/applications/io.github.mlamoure.IndigoDesktop.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Indigo Desktop for Linux
+Comment=Browse your Indigo home and control lights
+Exec="$bin/indigo-desktop"
+Icon=io.github.mlamoure.IndigoDesktop
+Categories=Utility;
+Terminal=false
+Actions=Settings;Demo;Log;
+
+[Desktop Action Settings]
+Name=Settings
+Exec="$bin/indigo-desktop" --setup
+
+[Desktop Action Demo]
+Name=Explore a sample home
+Exec="$bin/indigo-desktop" --demo
+
+[Desktop Action Log]
+Name=Event Log
+Exec="$bin/indigo-desktop" --event-log
+DESKTOP

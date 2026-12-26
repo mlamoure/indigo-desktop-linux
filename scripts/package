@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo build --release --locked
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+name="indigo-desktop-$version-$(uname -m)"
+stage=$(mktemp -d target/package.XXXXXX)
+mkdir -p "$stage/$name/bin"
+install -m755 target/release/indigo-desktop "$stage/$name/bin/"
+cp -R scripts packaging omarchy screenshots README.md "$stage/$name/"
+tar -C "$stage" -czf "target/$name.tar.gz" "$name"
+(cd target && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+printf 'Prepared target/%s.tar.gz\n' "$name"

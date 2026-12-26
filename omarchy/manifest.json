@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "indigo.desktop",
+  "name": "Indigo Desktop",
+  "version": "0.1.0",
+  "description": "Room controls and sensor readings for Indigo Desktop",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "BarWidget.qml"},
+  "barWidget": {
+    "displayName": "Indigo",
+    "description": "Room controls and sensor readings",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

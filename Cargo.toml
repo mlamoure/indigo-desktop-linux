@@ -1,0 +1,23 @@
+[package]
+name = "indigo-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Indigo Desktop for Linux"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui-component = "=0.13.0"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+url = "2"
+tungstenite = { version = "0.28", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring","std","tls12"] }
+fs2 = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = 0

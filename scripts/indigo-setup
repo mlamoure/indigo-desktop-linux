@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from threading import Thread
+from urllib.parse import urlsplit
+
+try:
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango
+except (ImportError, ValueError):
+    sys.exit("Indigo setup requires Python 3 PyGObject and GTK 4.")
+
+CONFIG_ROOT = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+CONFIG_PATH = CONFIG_ROOT / "indigo-desktop" / "config.json"
+DATA_ROOT = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+AUTOSTART = CONFIG_ROOT / "autostart/io.github.mlamoure.IndigoDesktop.desktop"
+LAUNCHER = DATA_ROOT / "applications" / AUTOSTART.name
+BAR_FILES = DATA_ROOT / "indigo-desktop/omarchy"
+PLUGIN = CONFIG_ROOT / "omarchy/plugins/indigo.desktop"
+
+
+def login_enabled():
+    if not AUTOSTART.exists():
+        return False
+    entry = GLib.KeyFile()
+    entry.load_from_file(str(AUTOSTART), GLib.KeyFileFlags.NONE)
+    for key, disabled in (("Hidden", "true"), ("X-GNOME-Autostart-enabled", "false")):
+        if key in entry.get_keys("Desktop Entry")[0] and entry.get_string("Desktop Entry", key) == disabled:
+            return False
+    return True
+
+
+def set_login(enabled):
+    if not enabled:
+        AUTOSTART.unlink(missing_ok=True)
+        return
+    # Reuse the installer's absolute executable path, including any spaces.
+    launcher = LAUNCHER.read_bytes()
+    AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+    GLib.file_set_contents(str(AUTOSTART), launcher)
+
+
+def restore_login(contents):
+    GLib.file_set_contents(str(AUTOSTART), contents)
+
+
+def shell_command(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=5, check=True).stdout
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("Could not reach the Omarchy shell. Check that it is running and try again.") from error
+
+
+def bar_enabled():
+    if not shutil.which("omarchy") or not shutil.which("omarchy-shell"):
+        return None
+    plugins = json.loads(shell_command("omarchy-shell", "shell", "listPlugins"))
+    if not isinstance(plugins, list) or not all(isinstance(p, dict) for p in plugins):
+        raise ValueError("Could not read the Omarchy plugin list.")
+    return any(p.get("id") == PLUGIN.name and p.get("enabled") is True for p in plugins)
+
+
+def set_bar(enabled):
+    if enabled:
+        if not all((PLUGIN / name).is_file() for name in ("BarWidget.qml", "manifest.json")):
+            shell_command("omarchy", "plugin", "validate", str(BAR_FILES))
+            PLUGIN.mkdir(parents=True, exist_ok=True)
+            for name in ("BarWidget.qml", "manifest.json"):
+                shutil.copyfile(BAR_FILES / name, PLUGIN / name)
+        shell_command("omarchy-shell", "shell", "rescanPlugins")
+    shell_command("omarchy", "plugin", "enable" if enabled else "disable", PLUGIN.name)
+    if bar_enabled() != enabled:
+        raise ValueError("Omarchy did not apply the menu bar change. Reopen Settings and try again.")
+
+
+def apply_preferences(old_bar, bar, old_login, login, save_config):
+    # Apply only changed switches. Restore earlier changes if saving fails.
+    undo = []
+    try:
+        if login != old_login:
+            previous = AUTOSTART.read_bytes() if AUTOSTART.exists() else None
+            set_login(login)
+            if previous is None:
+                undo.append((set_login, False))
+            else:
+                undo.append((restore_login, previous))
+        if old_bar is not None and bar != old_bar:
+            set_bar(bar)
+            undo.append((set_bar, old_bar))
+        save_config()
+    except (OSError, GLib.Error, ValueError, TypeError):
+        for restore, value in reversed(undo):
+            restore(value)
+        raise
+
+
+def add_switch(page, title, description):
+    row = Gtk.Box(spacing=20, margin_top=12, margin_bottom=12)
+    text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, hexpand=True)
+    label = Gtk.Label(label=title, xalign=0, css_classes=["heading"])
+    text.append(label)
+    text.append(Gtk.Label(label=description, xalign=0, wrap=True, max_width_chars=65,
+                          css_classes=["dim-label"]))
+    switch = Gtk.Switch(valign=Gtk.Align.CENTER, tooltip_text=title)
+    label.set_mnemonic_widget(switch)
+    row.append(text)
+    row.append(switch)
+    page.append(row)
+    return switch
+
+
+def read_config():
+    try:
+        config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise ValueError("The existing Indigo configuration could not be read.") from error
+    if not isinstance(config, dict) or not isinstance(config.get("endpoint", ""), str):
+        raise TypeError("The existing Indigo configuration is invalid.")
+    return config
+
+
+def validate_endpoint(value):
+    endpoint = value.strip()
+    message = "Enter an HTTPS or WSS origin such as https://indigo.example, with an optional port."
+    if any(character.isspace() or ord(character) < 32 for character in endpoint):
+        raise ValueError(message)
+    try:
+        origin = urlsplit(endpoint)
+        host = origin.hostname
+        port = origin.port
+        if (
+            origin.scheme not in {"https", "wss"} or not host or origin.username is not None
+            or origin.path or "?" in endpoint or "#" in endpoint or "%" in origin.netloc
+            or "\\" in origin.netloc or port == 0 or origin.netloc.endswith(":")
+        ):
+            raise ValueError(message)
+        if ":" in host:
+            ipaddress.IPv6Address(host)
+        else:
+            labels = host.rstrip(".").encode("idna").decode("ascii").split(".")
+            if not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+                       for label in labels):
+                raise ValueError(message)
+    except (ValueError, UnicodeError) as error:
+        raise ValueError(message) from error
+    return endpoint
+
+
+def session_tags():
+    """Read one snapshot from the running desktop without starting a connection."""
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime:
+        return set()
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(2)
+            client.connect(str(Path(runtime) / "indigo-desktop" / "live.sock"))
+            with client.makefile("rb") as stream:
+                snapshot = json.loads(stream.readline())
+            if snapshot.get("online"):
+                return {tag for tag in snapshot.get("tags", []) if isinstance(tag, str)}
+    except (OSError, ValueError):
+        pass
+    return set()
+
+
+def display_name(tag, prefix):
+    return tag.removeprefix(prefix).replace("-", " ").title() or tag
+
+
+class RoomMap(Gtk.Box):
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.rooms = {}
+        self.levels = []
+        self.tags = set()
+        self.automatic_levels = []
+        self.selected = None
+        self.dragged = None
+
+        self.hint = Gtk.Label(xalign=0, wrap=True)
+        self.append(self.hint)
+        columns = Gtk.Box(spacing=16, vexpand=True)
+        self.append(columns)
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, width_request=235)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, hexpand=True)
+        columns.append(left)
+        columns.append(right)
+        self.pool = Gtk.Button(label="Available tags", tooltip_text="Drag a room here to unassign it")
+        self.pool.connect("clicked", lambda _: self.move(self.selected, None))
+        left.append(self.pool)
+        self.search = Gtk.Entry(placeholder_text="Find or enter a room tag", secondary_icon_name="list-add-symbolic")
+        self.search.connect("changed", lambda _: self.refresh())
+        self.search.connect("activate", self.add_room)
+        self.search.connect("icon-release", lambda entry, _: self.add_room(entry))
+        left.append(self.search)
+        self.available, pool_view = self.scroll(left)
+        self.drop_zone(pool_view, None)
+        self.drop_zone(self.pool, None)
+
+        self.summary = Gtk.Label(xalign=0, css_classes=["heading"])
+        right.append(self.summary)
+        new = Gtk.Box(spacing=6)
+        self.new_level = Gtk.Entry(placeholder_text="Level name or tag", hexpand=True)
+        self.new_level.connect("activate", self.add_level)
+        new.append(self.new_level)
+        add = Gtk.Button(label="Add level")
+        add.connect("clicked", self.add_level)
+        new.append(add)
+        right.append(new)
+        self.cards, _ = self.scroll(right)
+        self.note = Gtk.Label(xalign=0, wrap=True, css_classes=["dim-label"])
+        self.append(self.note)
+
+    @staticmethod
+    def scroll(parent):
+        view = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                  min_content_height=215)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        view.set_child(box)
+        parent.append(view)
+        return box, view
+
+    def load(self, rooms, levels):
+        self.rooms = rooms.copy()
+        self.levels = list(dict.fromkeys(levels))
+        self.tags.update(rooms)
+        self.refresh()
+
+    def offer_tags(self, tags):
+        self.tags.update(tags)
+        self.automatic_levels = sorted(tag for tag in tags if tag.startswith("level-")
+                                       and tag not in self.rooms)
+        self.note.set_text("Only the local room map changes. Indigo tags stay as they are."
+                           if tags else "No live tag list. Enter a room tag and press Enter to add it.")
+        self.refresh()
+        return GLib.SOURCE_REMOVE
+
+    def destinations(self):
+        return list(dict.fromkeys([*self.levels, *self.rooms.values(), *self.automatic_levels]))
+
+    def add_room(self, entry):
+        tag = entry.get_text().strip()
+        if not tag or tag in self.destinations() or tag.startswith("level-"):
+            self.hint.set_text("Enter a room tag different from your level tags.")
+            return
+        self.tags.add(tag)
+        self.selected = tag
+        entry.set_text("")
+        self.refresh()
+
+    def add_level(self, _widget):
+        tag = self.new_level.get_text().strip()
+        if not tag or tag in self.destinations() or tag in self.rooms or tag.startswith("room-"):
+            self.hint.set_text("Enter a new level tag different from your room tags.")
+            return
+        self.levels.append(tag)
+        self.tags.add(tag)
+        self.new_level.set_text("")
+        if self.selected == tag:
+            self.selected = None
+        self.refresh()
+        self.new_level.grab_focus()
+
+    def remove_level(self, _button, level):
+        if level not in self.rooms.values():
+            self.levels.remove(level)
+            self.refresh()
+
+    def select(self, tag):
+        self.selected = None if self.selected == tag else tag
+        self.refresh()
+
+    def move(self, tag, level):
+        if not tag or tag not in self.tags or tag in self.destinations():
+            return False
+        if level is not None and level not in self.destinations():
+            return False
+        # Keep an implicit level visible when its last room moves away.
+        old = self.rooms.get(tag)
+        if old and old not in self.levels and old not in self.automatic_levels and old != level:
+            self.levels.append(old)
+        if level is None:
+            self.rooms.pop(tag, None)
+        else:
+            self.rooms[tag] = level
+        self.selected = None
+        self.search.set_text("")
+        GLib.idle_add(self.refresh)
+        return True
+
+    def drop_zone(self, widget, level):
+        target = Gtk.DropTarget.new(str, Gdk.DragAction.MOVE)
+        target.connect("drop", lambda _, tag, x, y: tag == self.dragged and self.move(tag, level))
+        widget.add_controller(target)
+
+    def chip(self, tag):
+        button = Gtk.Button(tooltip_text=tag)
+        label = Gtk.Label(label="⠿  " + display_name(tag, "room-"), xalign=0,
+                          max_width_chars=20, ellipsize=Pango.EllipsizeMode.END)
+        button.set_child(label)
+        if tag == self.selected:
+            button.add_css_class("suggested-action")
+        button.connect("clicked", lambda _: self.select(tag))
+        source = Gtk.DragSource(actions=Gdk.DragAction.MOVE)
+
+        def prepare(controller, x, y):
+            self.dragged = tag
+            controller.set_icon(Gtk.WidgetPaintable.new(button), int(x), int(y))
+            return Gdk.ContentProvider.new_for_value(tag)
+
+        source.connect("prepare", prepare)
+        source.connect("drag-end", lambda *_: setattr(self, "dragged", None))
+        button.add_controller(source)
+        return button
+
+    def refresh(self):
+        for box in (self.cards, self.available):
+            while child := box.get_first_child():
+                box.remove(child)
+        query = self.search.get_text().strip().casefold()
+        levels = self.destinations()
+        self.summary.set_text(f"{len(self.rooms)} mapped rooms   ·   {len(levels)} levels")
+        self.hint.set_text(f"Choose a level for {self.selected}, or click Available tags to unassign it."
+                           if self.selected else "Drag a room to a level, or select a room and click a level name.")
+        self.pool.set_label("Unassign room" if self.selected in self.rooms else "Available tags")
+
+
+        def matches(tag):
+            return query in tag.casefold() or query in display_name(tag, "room-").casefold()
+
+        for tag in sorted(self.tags, key=str.casefold):
+            if tag not in self.rooms and tag not in levels and not tag.startswith("level-") and matches(tag):
+                self.available.append(self.chip(tag))
+        if not self.available.get_first_child():
+            self.available.append(Gtk.Label(label="Press Enter to add this tag" if query else "No available tags",
+                                            css_classes=["dim-label"]))
+        if not levels:
+            self.cards.append(Gtk.Label(label="Add a level to start mapping rooms.", wrap=True))
+        for level in levels:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["level-card"])
+            self.drop_zone(card, level)
+            header = Gtk.Box(spacing=6)
+            title = Gtk.Button(label=display_name(level, "level-"), hexpand=True,
+                               tooltip_text=level, css_classes=["flat"])
+            title.get_child().set_xalign(0)
+            title.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+            title.get_child().set_max_width_chars(32)
+            title.connect("clicked", lambda _, dest=level: self.move(self.selected, dest))
+            header.append(title)
+            mapped = sorted((tag for tag, dest in self.rooms.items() if dest == level), key=str.casefold)
+            header.append(Gtk.Label(label=str(len(mapped)), css_classes=["dim-label"]))
+            if not mapped and level in self.levels:
+                remove = Gtk.Button(icon_name="edit-delete-symbolic", tooltip_text="Remove empty level")
+                remove.connect("clicked", self.remove_level, level)
+                header.append(remove)
+            card.append(header)
+            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, column_spacing=4,
+                               row_spacing=3, min_children_per_line=1, max_children_per_line=4)
+            for tag in mapped:
+                if matches(tag):
+                    flow.insert(self.chip(tag), -1)
+            if flow.get_first_child():
+                card.append(flow)
+            elif not mapped:
+                card.append(Gtk.Label(label="Drop rooms here", css_classes=["dim-label"]))
+            self.cards.append(card)
+        return GLib.SOURCE_REMOVE
+
+
+def save_settings(previous_endpoint, endpoint, key, rooms, levels, stay_connected):
+    config = read_config()
+    if config.get("endpoint", "") != previous_endpoint:
+        raise ValueError("The server setting changed while this window was open. Reopen Settings.")
+
+    if endpoint != previous_endpoint:
+        config = {}
+    config.update(endpoint=endpoint, rooms=rooms, levels=levels, stay_connected=stay_connected)
+    CONFIG_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False
+        ) as temporary:
+            temp_path = Path(temporary.name)
+            json.dump(config, temporary, indent=2, ensure_ascii=False)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+
+        if key:
+            secret_tool = shutil.which("secret-tool")
+            if not secret_tool:
+                raise ValueError("Install secret-tool to save the API key in your desktop keyring.")
+            try:
+                subprocess.run(
+                    [secret_tool, "store", "--label=Indigo Desktop for Linux",
+                     "application", "indigo-desktop", "server", endpoint],
+                    input=key.encode("utf-8"), stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, check=True, timeout=60,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                raise ValueError("The API key could not be saved. Unlock your desktop keyring and try again.") from error
+
+        os.replace(temp_path, CONFIG_PATH)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+class Setup(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="io.github.indigodesktop.Setup")
+        self.window = None
+        self.saving = False
+        self.config = {}
+
+    def do_activate(self):
+        if self.window is not None:
+            self.window.present()
+            return
+
+        self.window = Gtk.ApplicationWindow(
+            application=self, title="Indigo Desktop Settings", default_width=840, default_height=620
+        )
+        self.window.connect("close-request", lambda *_: self.saving)
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(page, f"set_margin_{side}")(20)
+        self.window.set_child(page)
+
+        css = Gtk.CssProvider()
+        css.load_from_data(b"""
+            .level-card { background: alpha(currentColor, .045); border: 1px solid alpha(currentColor,.16);
+                          border-radius: 12px; padding: 8px; }
+            .level-card:drop(active), .room-map scrolledwindow:drop(active) {
+                outline: 2px solid @theme_selected_bg_color; outline-offset: -3px;
+            }
+        """)
+        Gtk.StyleContext.add_provider_for_display(self.window.get_display(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        stack = Gtk.Stack(vexpand=True)
+        page.append(Gtk.StackSwitcher(stack=stack, halign=Gtk.Align.CENTER))
+        page.append(stack)
+        general = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_top=16,
+                          margin_start=12, margin_end=12)
+        stack.add_titled(general, "general", "General")
+        general.append(Gtk.Label(label="On this computer", xalign=0, css_classes=["title-2"]))
+        self.bar = add_switch(general, "Show Indigo in the menu bar",
+                              "Open Quick Controls from the house icon in the Omarchy bar.")
+        self.bar.get_parent().set_visible(False)
+        self.bar_separator = Gtk.Separator(visible=False)
+        general.append(self.bar_separator)
+        self.background = add_switch(
+            general, "Stay connected in the background",
+            "Keep receiving device updates and events after you close the window and Quick Controls. "
+            "When off, Indigo disconnects after one minute.")
+        general.append(Gtk.Separator())
+        self.login = add_switch(general, "Start automatically at login",
+                                "Open the Indigo Desktop window when you sign in to Linux.")
+        self.old_bar = None
+        self.old_login = False
+
+        connection = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_top=12)
+        stack.add_titled(connection, "connection", "Connection")
+        self.room_map = RoomMap()
+        self.room_map.add_css_class("room-map")
+        stack.add_titled(self.room_map, "rooms", "Room map")
+
+        self.endpoint = Gtk.Entry(placeholder_text="https://indigo.example")
+        self.add_field(connection, "_Server origin", self.endpoint)
+
+        self.key = Gtk.PasswordEntry(placeholder_text="Indigo API key", show_peek_icon=False)
+        self.add_field(connection, "_API key", self.key)
+        connection.append(Gtk.Label(label="Leave the key blank to keep it for the current server.",
+                              xalign=0, wrap=True, css_classes=["dim-label"]))
+
+        self.status = Gtk.Label(xalign=0, wrap=True)
+        self.status.set_visible(False)
+        page.append(self.status)
+
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        page.append(buttons)
+        cancel = Gtk.Button(label="_Cancel", use_underline=True)
+        cancel.connect("clicked", lambda *_: self.window.close())
+        buttons.append(cancel)
+        self.save = Gtk.Button(label="_Save", use_underline=True)
+        self.save.add_css_class("suggested-action")
+        self.save.connect("clicked", self.submit)
+        buttons.append(self.save)
+
+        try:
+            self.config = read_config()
+            if not self.config.get("endpoint"):
+                stack.set_visible_child_name("connection")
+            self.background.set_active(self.config.get("stay_connected", True) is True)
+            self.endpoint.set_text(self.config.get("endpoint", ""))
+            rooms = self.config.get("rooms", {})
+            levels = self.config.get("levels", [])
+            if not isinstance(rooms, dict) or not all(isinstance(level, str) for level in rooms.values()):
+                raise ValueError("The existing room map is invalid.")
+            if not isinstance(levels, list) or not all(isinstance(level, str) for level in levels):
+                raise ValueError("The existing level tags are invalid.")
+            self.room_map.load(rooms, levels)
+
+            def load_tags():
+                GLib.idle_add(self.room_map.offer_tags, session_tags())
+
+            Thread(target=load_tags, daemon=True).start()
+        except (TypeError, ValueError) as error:
+            self.show_status(str(error))
+            self.save.set_sensitive(False)
+
+        try:
+            self.old_login = login_enabled()
+            self.login.set_active(self.old_login)
+        except (OSError, GLib.Error):
+            self.login.set_sensitive(False)
+            self.show_status("The login entry could not be read. Other settings are still available.")
+
+        def discover_bar():
+            try:
+                enabled = bar_enabled()
+            except (TypeError, ValueError):
+                GLib.idle_add(self.show_status, "Menu bar settings are unavailable. Check the Omarchy shell.")
+            else:
+                if enabled is not None:
+                    GLib.idle_add(self.show_bar, enabled)
+
+        Thread(target=discover_bar, daemon=True).start()
+        self.window.present()
+
+    def show_bar(self, enabled):
+        self.old_bar = enabled
+        self.bar.set_active(enabled)
+        self.bar.get_parent().set_visible(True)
+        self.bar_separator.set_visible(True)
+        return GLib.SOURCE_REMOVE
+
+    def add_field(self, page, label, widget, mnemonic_widget=None):
+        caption = Gtk.Label(label=label, use_underline=True, xalign=0)
+        caption.set_mnemonic_widget(mnemonic_widget or widget)
+        page.append(caption)
+        page.append(widget)
+
+    def show_status(self, message):
+        self.status.set_label(message)
+        self.status.set_visible(True)
+
+    def submit(self, _button):
+        try:
+            endpoint = self.endpoint.get_text().strip()
+            previous_endpoint = self.config.get("endpoint", "")
+            key = self.key.get_text().strip()
+            if endpoint or key or previous_endpoint:
+                endpoint = validate_endpoint(endpoint)
+            elif self.room_map.rooms or self.room_map.levels:
+                raise ValueError("Enter your server and API key under Connection first.")
+            if not key and endpoint != previous_endpoint:
+                raise ValueError("Enter an API key for this server.")
+            rooms = self.room_map.rooms.copy()
+            levels = self.room_map.levels.copy()
+        except (TypeError, ValueError) as error:
+            self.show_status(str(error))
+            return
+
+        if previous_endpoint and endpoint != previous_endpoint:
+            dialog = Gtk.MessageDialog(
+                transient_for=self.window, modal=True, text="Change Indigo server?",
+                secondary_text="This replaces the current server connection and clears its room settings. "
+                               "Set up the new server’s room map after saving."
+            )
+            dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dialog.add_button("Change server", Gtk.ResponseType.ACCEPT)
+            dialog.set_default_response(Gtk.ResponseType.CANCEL)
+
+            def confirmed(prompt, response):
+                prompt.destroy()
+                if response == Gtk.ResponseType.ACCEPT:
+                    self.start_save(previous_endpoint, endpoint, key, {}, [])
+
+            dialog.connect("response", confirmed)
+            dialog.present()
+        else:
+            self.start_save(previous_endpoint, endpoint, key, rooms, levels)
+
+    def start_save(self, previous_endpoint, endpoint, key, rooms, levels):
+        stay_connected = self.background.get_active()
+        old_bar, bar = self.old_bar, self.bar.get_active()
+        login = self.login.get_active()
+        changed = (key or endpoint != previous_endpoint or rooms != self.config.get("rooms", {})
+                   or levels != self.config.get("levels", [])
+                   or stay_connected != self.config.get("stay_connected", True))
+
+        def save_config():
+            if changed:
+                save_settings(previous_endpoint, endpoint, key, rooms, levels, stay_connected)
+
+        self.saving = True
+        self.window.get_child().set_sensitive(False)
+        self.show_status("Saving…")
+
+        def worker():
+            try:
+                apply_preferences(old_bar, bar, self.old_login, login, save_config)
+            except (TypeError, ValueError) as error:
+                GLib.idle_add(self.finish_save, str(error))
+            except (OSError, GLib.Error):
+                GLib.idle_add(self.finish_save, "Could not save settings. Check your installation and file permissions.")
+            else:
+                GLib.idle_add(self.finish_save, None)
+
+        Thread(target=worker, daemon=True).start()
+
+    def finish_save(self, error):
+        self.saving = False
+        if error:
+            self.show_status(error)
+            self.window.get_child().set_sensitive(True)
+        else:
+            self.key.set_text("")
+            self.window.close()
+        return GLib.SOURCE_REMOVE
+
+
+if __name__ == "__main__":
+    sys.exit(Setup().run(sys.argv))
